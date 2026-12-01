@@ -293,6 +293,10 @@ public struct LegacyNotificationParserImpl: LegacyNotificationParser {
     /// `url` is not set as the notification's or the Answer action's URL: this parser cannot check it against the
     /// sending server (the relay runs it too), so it only travels in `homeassistant`, and the app opens it on
     /// Answer or a tap once it has validated it, as it does for CallKit. Decline never opens anything.
+    ///
+    /// `entity_id` is the camera that carries the answered call. It is already set at the top level of the payload,
+    /// which shows that camera live in the expanded notification; it is copied into `homeassistant` too, where the
+    /// app reads every other call field.
     private func applyIncomingCall(input: [String: Any], data: [String: Any], payload: inout [String: Any]) {
         let caller = (data["caller"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let hasVideo = data["video"] as? Bool ?? true
@@ -340,7 +344,7 @@ public struct LegacyNotificationParserImpl: LegacyNotificationParser {
         var homeassistant = payload["homeassistant"] as? [String: Any] ?? [:]
         homeassistant["command"] = LegacyNotificationCommandType.incomingCall.rawValue
         homeassistant["video"] = hasVideo
-        for key in ["tag", "caller", "url", "timeout"] {
+        for key in ["tag", "caller", "url", "timeout", "entity_id"] {
             if let value = data[key] {
                 homeassistant[key] = value
             }

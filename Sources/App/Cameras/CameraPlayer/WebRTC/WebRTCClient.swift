@@ -332,9 +332,10 @@ final class WebRTCClient: NSObject, WebRTCStreamClient {
     /// The view remote video renders into. Held here because the track that ends up carrying the
     /// video is only known once the remote description has been applied.
     private weak var renderer: RTCVideoRenderer?
-    /// Remote audio starts muted, matching the player's default. `unmuteAudio()` flips this so a
-    /// track adopted later comes up in the state the user last chose rather than blaring.
-    private var isRemoteAudioEnabled = false
+    /// Remote audio starts muted for the player, matching its default, and on for a call, which is
+    /// answered to be heard. `unmuteAudio()` flips this so a track adopted later comes up in the state
+    /// the user last chose rather than blaring.
+    private var isRemoteAudioEnabled: Bool
 
     @available(*, unavailable)
     override init() {
@@ -343,9 +344,10 @@ final class WebRTCClient: NSObject, WebRTCStreamClient {
 
     init(configuration: WebRTCClientConfiguration, media: WebRTCClientMedia = .playback) {
         self.media = media
-        let factory = media.recordsMicrophone ? WebRTCClient.recordingFactory : WebRTCClient.playbackFactory
+        let factory = media.usesVoiceAudioDevice ? WebRTCClient.recordingFactory : WebRTCClient.playbackFactory
         self.factory = factory
-        if media.recordsMicrophone {
+        self.isRemoteAudioEnabled = media.playsRemoteAudioImmediately
+        if media.managesAudioSession {
             WebRTCClient.configureRecordingAudioSession()
         }
 
@@ -419,7 +421,7 @@ final class WebRTCClient: NSObject, WebRTCStreamClient {
 
     func closeConnection() {
         peerConnection.close()
-        guard media.recordsMicrophone else { return }
+        guard media.managesAudioSession else { return }
         WebRTCClient.restorePlaybackAudioSession()
     }
 
@@ -515,14 +517,14 @@ final class WebRTCClient: NSObject, WebRTCStreamClient {
 
     private func createMediaTracks() {
         switch media {
-        case .playback:
+        case .playback, .callPlayback:
             // Receive-only transceivers, matching the frontend player: we never send media, so no
             // local track or capturer is needed (RTCCameraVideoCapturer is unavailable in app
             // extensions anyway), and the offer negotiates recvonly m-lines.
             let audioTransceiverInit = RTCRtpTransceiverInit()
             audioTransceiverInit.direction = .recvOnly
             peerConnection.addTransceiver(of: .audio, init: audioTransceiverInit)
-        case .microphone:
+        case .microphone, .callMicrophone:
             addMicrophoneTransceiver()
             return
         }

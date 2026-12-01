@@ -8,6 +8,7 @@
             "video": false,
             "url": "/lovelace/visio",
             "timeout": 30,
+            "entity_id": "camera.front_door",
             "action_data": {
                 "room": "salon"
             }
@@ -24,6 +25,7 @@
         "apns-collapse-id": "visio_2"
     },
     "payload": {
+        "entity_id": "camera.front_door",
         "aps": {
             "alert": {
                 "title": "Toulouse",
@@ -55,7 +57,8 @@
             "tag": "visio_2",
             "caller": "Papa",
             "url": "/lovelace/visio",
-            "timeout": 30
+            "timeout": 30,
+            "entity_id": "camera.front_door"
         }
     }
 }

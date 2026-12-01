@@ -1,6 +1,8 @@
+import AVFoundation
 import CallKit
 @testable import HomeAssistant
 @testable import Shared
+import WebRTC
 import XCTest
 
 final class IncomingCallControllerTests: XCTestCase {
@@ -13,6 +15,11 @@ final class IncomingCallControllerTests: XCTestCase {
     private var isAppActive: Bool!
     private var date: Date!
     private var queuedEnds: [IncomingCallEndRequest]!
+    private var transactions: FakeIncomingCallTransactions!
+    private var audio: FakeIncomingCallAudioSession!
+    private var medias: [FakeIncomingCallMedia]!
+    private var hasMediaServer: Bool!
+    private var screens: [IncomingCallScreenModel]!
     // Any provider will do as the delegate methods' argument; the controller only talks to `provider`.
     private var cxProvider: CXProvider!
 
@@ -27,8 +34,22 @@ final class IncomingCallControllerTests: XCTestCase {
         isAppActive = false
         date = Date(timeIntervalSince1970: 1_000_000)
         queuedEnds = []
+        transactions = FakeIncomingCallTransactions()
+        audio = FakeIncomingCallAudioSession()
+        medias = []
+        hasMediaServer = true
+        screens = []
         controller = IncomingCallController(
             provider: provider,
+            transactions: transactions,
+            audio: audio,
+            makeMedia: { [unowned self] request in
+                guard request.cameraEntityID != nil, hasMediaServer else { return nil }
+                let media = FakeIncomingCallMedia()
+                medias.append(media)
+                return media
+            },
+            presentScreen: { [unowned self] in screens.append($0) },
             sendAction: { [unowned self] action, request in sent.append((action, request.tag)) },
             open: { [unowned self] in opened.append($0) },
             postFallback: { [unowned self] in fallbacks.append($0) },
@@ -48,6 +69,10 @@ final class IncomingCallControllerTests: XCTestCase {
         provider = nil
         cxProvider = nil
         scheduled = nil
+        transactions = nil
+        audio = nil
+        medias = nil
+        screens = nil
         super.tearDown()
     }
 
@@ -55,7 +80,8 @@ final class IncomingCallControllerTests: XCTestCase {
         tag: String = "visio",
         caller: String? = "Papa",
         hasVideo: Bool = true,
-        webhookID: String? = "server"
+        webhookID: String? = "server",
+        camera: String? = nil
     ) -> IncomingCallRequest {
         .init(
             tag: tag,
@@ -64,8 +90,20 @@ final class IncomingCallControllerTests: XCTestCase {
             url: "/visio",
             timeout: 30,
             webhookID: webhookID,
+            cameraEntityID: camera,
             actionData: ["tag": tag, "room": "salon"]
         )
+    }
+
+    private func cameraCall(tag: String = "door", hasVideo: Bool = true) -> IncomingCallRequest {
+        request(tag: tag, caller: "Front door", hasVideo: hasVideo, camera: "camera.front_door")
+    }
+
+    /// Rings a camera call and answers it, returning the call and its media.
+    private func answeredCameraCall(hasVideo: Bool = true) throws -> (UUID, FakeIncomingCallMedia) {
+        let uuid = try XCTUnwrap(ring(cameraCall(hasVideo: hasVideo)))
+        controller.provider(cxProvider, perform: CXAnswerCallAction(call: uuid))
+        return (uuid, try XCTUnwrap(medias.last))
     }
 
     private func end(_ tag: String = "visio", server: String? = "server") -> IncomingCallEndRequest {
@@ -306,6 +344,263 @@ final class IncomingCallControllerTests: XCTestCase {
         // A new call with the same tag rings again.
         _ = ring(request())
         XCTAssertEqual(provider.reports.count, 2)
+    }
+
+    // MARK: - Calls with a camera
+
+    func testAnsweringACameraCallConnectsItsCamera() throws {
+        let (uuid, media) = try answeredCameraCall()
+
+        XCTAssertEqual(audio.events, [.prepare(hasVideo: true)], "set up before CallKit activates it")
+        XCTAssertEqual(media.startCount, 1)
+        XCTAssertEqual(sentActions, [.answer])
+        XCTAssertTrue(opened.isEmpty, "the call is carried, not handed to a page")
+        XCTAssertEqual(scheduled.count, 1, "no hand-off timer")
+        XCTAssertTrue(scheduled[0].1.isCancelled, "the ring timeout is cancelled")
+        XCTAssertTrue(provider.ends.isEmpty)
+        XCTAssertTrue(screens.isEmpty, "answered on the lock screen: no app screen yet")
+
+        media.connect()
+        XCTAssertTrue(provider.ends.isEmpty)
+        _ = uuid
+    }
+
+    func testAnAudioCallStartsOnTheEarpiece() throws {
+        _ = try answeredCameraCall(hasVideo: false)
+        XCTAssertEqual(audio.events, [.prepare(hasVideo: false)])
+    }
+
+    func testACameraCallIsNotHandedOffWhenTheAppComesToTheFront() throws {
+        let (uuid, _) = try answeredCameraCall()
+
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertTrue(provider.ends.isEmpty)
+        XCTAssertEqual(screens.count, 1, "the call screen is shown instead")
+
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(screens.count, 1, "and only once")
+        _ = uuid
+    }
+
+    func testACameraCallAnsweredInTheForegroundShowsItsScreenAtOnce() throws {
+        isAppActive = true
+        _ = try answeredCameraCall()
+        XCTAssertEqual(screens.count, 1)
+        XCTAssertTrue(provider.ends.isEmpty)
+    }
+
+    func testMutingReachesTheCamera() throws {
+        let (uuid, media) = try answeredCameraCall()
+        controller.provider(cxProvider, perform: CXSetMutedCallAction(call: uuid, muted: true))
+        XCTAssertTrue(media.isMuted)
+        controller.provider(cxProvider, perform: CXSetMutedCallAction(call: uuid, muted: false))
+        XCTAssertFalse(media.isMuted)
+    }
+
+    func testHangingUpACameraCall() throws {
+        let (uuid, media) = try answeredCameraCall()
+        media.connect()
+
+        controller.provider(cxProvider, perform: CXEndCallAction(call: uuid))
+
+        XCTAssertEqual(sentActions, [.answer, .hangUp])
+        XCTAssertTrue(media.isStopped)
+        XCTAssertEqual(audio.events.last, .reset)
+        XCTAssertTrue(provider.ends.isEmpty, "CallKit ended it itself")
+    }
+
+    func testALostCameraEndsTheCallAsFailed() throws {
+        let (uuid, media) = try answeredCameraCall()
+        media.connect()
+
+        media.end(.lost)
+
+        XCTAssertEqual(provider.ends, [.init(uuid: uuid, reason: .failed)])
+        XCTAssertEqual(sentActions, [.answer, .failed])
+        XCTAssertTrue(media.isStopped)
+        XCTAssertEqual(audio.events.last, .reset)
+    }
+
+    func testACameraThatNeverConnectsEndsTheCallAsFailed() throws {
+        let (uuid, media) = try answeredCameraCall()
+        media.end(.failedToConnect)
+        XCTAssertEqual(provider.ends, [.init(uuid: uuid, reason: .failed)])
+        XCTAssertEqual(sentActions, [.answer, .failed])
+    }
+
+    func testClearNotificationEndsAnAnsweredCameraCall() throws {
+        let (uuid, media) = try answeredCameraCall()
+        media.connect()
+
+        controller.end(end("door"))
+
+        XCTAssertEqual(provider.ends, [.init(uuid: uuid, reason: .remoteEnded)])
+        XCTAssertTrue(media.isStopped)
+        XCTAssertEqual(sentActions, [.answer], "Home Assistant ended it: no event back")
+    }
+
+    func testANewCallIsBusyDuringACameraCall() throws {
+        _ = try answeredCameraCall()
+        _ = ring(request(tag: "other"))
+        XCTAssertEqual(sentActions, [.answer, .busy])
+        XCTAssertEqual(provider.reports.count, 1)
+    }
+
+    func testResetStopsTheCamera() throws {
+        let (_, media) = try answeredCameraCall()
+        controller.providerDidReset(cxProvider)
+        XCTAssertTrue(media.isStopped)
+        XCTAssertEqual(audio.events.last, .reset)
+    }
+
+    func testACameraCallWhoseServerIsGoneOpensItsPage() throws {
+        hasMediaServer = false
+        let uuid = try XCTUnwrap(ring(cameraCall()))
+        controller.provider(cxProvider, perform: CXAnswerCallAction(call: uuid))
+        XCTAssertEqual(opened.map(\.tag), ["door"])
+        XCTAssertTrue(audio.events.isEmpty)
+    }
+
+    // MARK: - Audio session
+
+    func testTheAudioSessionIsHandedToWebRTCOnlyForCameraCalls() throws {
+        let session = AVAudioSession.sharedInstance()
+        let ringOnly = try XCTUnwrap(ring(request()))
+        controller.provider(cxProvider, perform: CXAnswerCallAction(call: ringOnly))
+        controller.provider(cxProvider, didActivate: session)
+        controller.provider(cxProvider, didDeactivate: session)
+        XCTAssertTrue(audio.events.isEmpty)
+        controller.provider(cxProvider, perform: CXEndCallAction(call: ringOnly))
+
+        let (uuid, _) = try answeredCameraCall()
+        controller.provider(cxProvider, didActivate: session)
+        controller.provider(cxProvider, perform: CXEndCallAction(call: uuid))
+        // CallKit deactivates the session after the call is gone.
+        controller.provider(cxProvider, didDeactivate: session)
+        XCTAssertEqual(audio.events, [.prepare(hasVideo: true), .activate, .reset, .deactivate])
+    }
+
+    // MARK: - Answered from the notification
+
+    func testAnsweringACameraCallFromItsNotificationConnectsIt() throws {
+        isAppActive = true
+        XCTAssertTrue(controller.answer(fromNotification: cameraCall()))
+        settle()
+
+        let uuid = try XCTUnwrap(provider.reports.last?.uuid)
+        let answer = try XCTUnwrap(transactions.actions.first as? CXAnswerCallAction)
+        XCTAssertEqual(answer.callUUID, uuid)
+
+        // CallKit performs the answer it was asked for.
+        controller.provider(cxProvider, perform: CXAnswerCallAction(call: uuid))
+        XCTAssertEqual(medias.count, 1)
+        XCTAssertEqual(medias[0].startCount, 1)
+        XCTAssertEqual(screens.count, 1)
+        XCTAssertTrue(sent.isEmpty, "the notification action already sent CALL_ANSWER")
+    }
+
+    func testOnlyCameraCallsAreConnectedFromTheirNotification() {
+        XCTAssertFalse(controller.answer(fromNotification: request()))
+        XCTAssertTrue(provider.reports.isEmpty)
+    }
+
+    func testAnsweringFromTheNotificationDuringAnotherCallOpensThePage() {
+        _ = ring(request(tag: "first"))
+        XCTAssertFalse(controller.answer(fromNotification: cameraCall()))
+        XCTAssertEqual(provider.reports.count, 1)
+    }
+
+    func testWhenCallKitWillNotAnswerThePageOpens() throws {
+        transactions.error = NSError(domain: "test", code: 1)
+        XCTAssertTrue(controller.answer(fromNotification: cameraCall()))
+        settle()
+        settle()
+
+        let uuid = try XCTUnwrap(provider.reports.last?.uuid)
+        XCTAssertEqual(provider.ends, [.init(uuid: uuid, reason: .failed)])
+        XCTAssertEqual(opened.map(\.tag), ["door"])
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testWhenCallKitCannotReportAnAnsweredCallThePageOpens() {
+        provider.reportError = CXErrorCodeIncomingCallError(.unknown)
+        XCTAssertTrue(controller.answer(fromNotification: cameraCall()))
+        settle()
+        XCTAssertEqual(opened.map(\.tag), ["door"])
+        XCTAssertTrue(fallbacks.isEmpty, "no second notification for a call the user answered")
+    }
+
+    // MARK: - Call screen
+
+    @MainActor
+    func testTheScreenButtonsGoThroughCallKit() throws {
+        isAppActive = true
+        let (uuid, _) = try answeredCameraCall()
+        let screen = try XCTUnwrap(screens.first)
+
+        screen.toggleMuted()
+        let mute = try XCTUnwrap(transactions.actions.last as? CXSetMutedCallAction)
+        XCTAssertEqual(mute.callUUID, uuid)
+        XCTAssertTrue(mute.isMuted)
+
+        screen.hangUp()
+        let hangUp = try XCTUnwrap(transactions.actions.last as? CXEndCallAction)
+        XCTAssertEqual(hangUp.callUUID, uuid)
+    }
+
+    @MainActor
+    func testTheSpeakerButtonSwitchesTheRoute() throws {
+        isAppActive = true
+        _ = try answeredCameraCall()
+        let screen = try XCTUnwrap(screens.first)
+
+        screen.toggleSpeaker()
+
+        XCTAssertEqual(audio.events.last, .speaker(true))
+        XCTAssertTrue(screen.isSpeakerEnabled)
+    }
+
+    @MainActor
+    func testTheScreenFollowsTheCall() throws {
+        isAppActive = true
+        let (_, media) = try answeredCameraCall()
+        let screen = try XCTUnwrap(screens.first)
+        XCTAssertEqual(screen.callerName, "Front door")
+        XCTAssertTrue(screen.hasVideo)
+        XCTAssertEqual(screen.status, .connecting)
+
+        media.connect(microphone: false)
+        XCTAssertEqual(screen.status, .connected)
+        XCTAssertFalse(screen.isMicrophoneAvailable, "listen-only")
+
+        media.isMicrophoneAvailable = true
+        media.setMuted(true)
+        XCTAssertTrue(screen.isMicrophoneAvailable)
+        XCTAssertTrue(screen.isMuted)
+
+        var dismissed = false
+        screen.onDismiss = { dismissed = true }
+        media.end(.lost)
+        XCTAssertEqual(screen.status, .ended)
+        XCTAssertTrue(dismissed)
+    }
+
+    @MainActor
+    func testTheScreenDrawsTheCamerasVideo() throws {
+        isAppActive = true
+        let (_, media) = try answeredCameraCall()
+        let renderer = RTCMTLVideoView(frame: .zero)
+        try XCTUnwrap(screens.first).attach(renderer: renderer)
+        XCTAssertTrue(media.renderer === renderer)
+    }
+
+    func testFallbackNotificationOfACameraCallShowsTheCamera() {
+        let content = IncomingCallController.fallbackRequest(for: cameraCall()).content
+        XCTAssertEqual(content.userInfo["entity_id"] as? String, "camera.front_door")
+        let homeassistant = content.userInfo["homeassistant"] as? [String: Any]
+        XCTAssertEqual(homeassistant?["entity_id"] as? String, "camera.front_door", "read back on Answer")
+        let answered = try? IncomingCallRequest.parse(userInfo: content.userInfo, allowNotification: true).get()
+        XCTAssertEqual(answered?.cameraEntityID, "camera.front_door", "answering the notification connects it")
     }
 
     // MARK: - Default dependencies

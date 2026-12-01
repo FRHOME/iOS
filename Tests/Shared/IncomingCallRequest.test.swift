@@ -55,6 +55,50 @@ final class IncomingCallRequestTests: XCTestCase {
         )
     }
 
+    // MARK: - Camera
+
+    func testCameraEntityIsKept() throws {
+        let call = try request(["tag": "a", "entity_id": "camera.front_door"])
+        XCTAssertEqual(call.cameraEntityID, "camera.front_door")
+        XCTAssertTrue(call.carriesMedia)
+        XCTAssertEqual(call.actionData["entity_id"] as? String, "camera.front_door", "sent back with every event")
+    }
+
+    func testNoCameraMeansARingOnlyCall() throws {
+        let call = try request(["tag": "a"])
+        XCTAssertNil(call.cameraEntityID)
+        XCTAssertFalse(call.carriesMedia)
+    }
+
+    func testOnlyCameraEntitiesAreAccepted() throws {
+        for value: Any in [
+            "lock.front_door",
+            "camera.",
+            "camera",
+            "Camera.front_door",
+            "camera.Front_Door",
+            "camera.front-door",
+            "camera.front door",
+            "camera.front_door/../x",
+            "camera.front_door\n",
+            " camera.front_door",
+            "camera.é",
+            "camera." + String(repeating: "a", count: IncomingCallRequest.maximumEntityIDLength),
+            42,
+            ["camera.front_door"],
+        ] {
+            XCTAssertNil(try request(["tag": "a", "entity_id": value]).cameraEntityID, "\(value)")
+        }
+        XCTAssertEqual(try request(["tag": "a", "entity_id": "camera.door_2"]).cameraEntityID, "camera.door_2")
+    }
+
+    func testTheCameraIsPartOfEquality() throws {
+        XCTAssertNotEqual(
+            try request(["tag": "a", "entity_id": "camera.front_door"]),
+            try request(["tag": "a", "entity_id": "camera.back_door"])
+        )
+    }
+
     // MARK: - Video and timeout
 
     func testVideoDefaultsToTrue() throws {

@@ -193,6 +193,14 @@ final class NotificationSettingsViewModel: ObservableObject {
             Current.settingsStore.incomingCallsEnabled = incomingCallsEnabled
             // Start from a clean slate either way: calls that rang before do not count against the next ones.
             IncomingCallGuard().reset()
+            if incomingCallsEnabled, oldValue != incomingCallsEnabled {
+                // Asked now, while the user is looking: a call answered on the lock screen cannot ask, and
+                // without it a camera call is listen-only.
+                Task {
+                    let granted = await WebRTCMicrophonePermission.request()
+                    Current.Log.info("incoming calls: microphone \(granted ? "allowed" : "not allowed")")
+                }
+            }
         }
     }
 

@@ -411,7 +411,8 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
     }
 
     /// Answer, or a tap, on an incoming call shown as a notification opens the call's page, after the same check
-    /// as on the CallKit path: only a page on the server that sent the call. Decline opens nothing. The event
+    /// as on the CallKit path: only a page on the server that sent the call. Answer on a call that names a camera
+    /// connects it instead (`IncomingCallController.answer(fromNotification:)`). Decline opens nothing. The event
     /// for the action is sent by the caller, as for any notification.
     func handleOpenedIncomingCall(content: UNNotificationContent, actionIdentifier: String, server: Server) {
         guard actionIdentifier == IncomingCallAction.answer.rawValue
@@ -427,7 +428,14 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
             serverURLs: IncomingCallRouting.serverURLs(for: server),
             allowNotification: true
         ) {
-        case let .success(request): url = request.url
+        case let .success(request):
+            // A camera call answered from its notification is connected through CallKit, like one that rang.
+            // Only the Answer action does that: tapping the notification never opens the microphone.
+            if actionIdentifier == IncomingCallAction.answer.rawValue, IncomingCallFeature.isEnabled,
+               incomingCallController.answer(fromNotification: request) {
+                return
+            }
+            url = request.url
         case .failure: url = nil
         }
 

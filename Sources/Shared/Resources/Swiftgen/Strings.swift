@@ -3332,6 +3332,20 @@ public enum L10n {
       /// Decline
       public static var decline: String { return L10n.tr("Localizable", "incoming_call.action.decline") }
     }
+    public enum Screen {
+      /// Connecting…
+      public static var connecting: String { return L10n.tr("Localizable", "incoming_call.screen.connecting") }
+      /// End call
+      public static var endCall: String { return L10n.tr("Localizable", "incoming_call.screen.end_call") }
+      /// Listen only: this camera can't hear you
+      public static var listenOnly: String { return L10n.tr("Localizable", "incoming_call.screen.listen_only") }
+      /// Mute
+      public static var mute: String { return L10n.tr("Localizable", "incoming_call.screen.mute") }
+      /// Speaker
+      public static var speaker: String { return L10n.tr("Localizable", "incoming_call.screen.speaker") }
+      /// Unmute
+      public static var unmute: String { return L10n.tr("Localizable", "incoming_call.screen.unmute") }
+    }
   }
 
   public enum Kiosk {
@@ -7742,7 +7756,7 @@ public enum L10n {
         }
       }
       public enum IncomingCalls {
-        /// When Home Assistant sends an incoming_call notification, your phone rings like a phone call, on the lock screen too, and answering opens the page the call names. It rings while local push is active or the app is open; otherwise the call arrives as a notification. Calls are not added to your call history. While Focus or Do Not Disturb is on, they don't ring and are reported as missed.
+        /// When Home Assistant sends an incoming_call notification, your phone rings like a phone call, on the lock screen too. A call that names a camera (entity_id) is answered like a phone call: you hear the camera, on the earpiece, the speaker, your headphones or in CarPlay, and it hears you when it supports two-way audio. Other calls open the page they name. Calls ring while local push is active or the app is open; otherwise they arrive as a notification. They are not added to your call history. While Focus or Do Not Disturb is on, they don't ring and are reported as missed.
         public static var footer: String { return L10n.tr("Localizable", "settings_details.notifications.incoming_calls.footer") }
         /// Ring incoming calls
         public static var title: String { return L10n.tr("Localizable", "settings_details.notifications.incoming_calls.title") }

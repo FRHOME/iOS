@@ -47,6 +47,33 @@ final class WebRTCClientMediaTests: XCTestCase {
     func testOnlyClientsThatSendAudioRecordTheMicrophone() {
         XCTAssertFalse(WebRTCClientMedia.playback.recordsMicrophone)
         XCTAssertTrue(WebRTCClientMedia.microphone.recordsMicrophone)
+        XCTAssertFalse(WebRTCClientMedia.callPlayback.recordsMicrophone)
+        XCTAssertTrue(WebRTCClientMedia.callMicrophone.recordsMicrophone)
+    }
+
+    func testACallNegotiatesLikeThePlayer() throws {
+        XCTAssertEqual(try offeredMedia(for: .callPlayback), try offeredMedia(for: .playback))
+        XCTAssertEqual(try offeredMedia(for: .callMicrophone), try offeredMedia(for: .microphone))
+    }
+
+    func testACallRunsOnTheVoiceAudioDeviceAndLeavesTheSessionToCallKit() {
+        XCTAssertFalse(WebRTCClientMedia.playback.usesVoiceAudioDevice)
+        for media in [WebRTCClientMedia.microphone, .callPlayback, .callMicrophone] {
+            XCTAssertTrue(media.usesVoiceAudioDevice)
+        }
+        XCTAssertTrue(WebRTCClientMedia.microphone.managesAudioSession)
+        for media in [WebRTCClientMedia.playback, .callPlayback, .callMicrophone] {
+            XCTAssertFalse(media.managesAudioSession, "\(media)")
+        }
+    }
+
+    func testOnlyACallPlaysTheCamerasAudioRightAway() {
+        XCTAssertTrue(WebRTCClientMedia.callPlayback.playsRemoteAudioImmediately)
+        for media in [WebRTCClientMedia.playback, .microphone, .callMicrophone] {
+            XCTAssertFalse(media.playsRemoteAudioImmediately, "\(media)")
+        }
+        XCTAssertTrue(WebRTCClientMedia.callPlayback.receivesMedia)
+        XCTAssertFalse(WebRTCClientMedia.callMicrophone.receivesMedia)
     }
 
     private func offeredMedia(for media: WebRTCClientMedia) throws -> [OfferedMedia] {

@@ -1,3 +1,4 @@
+import AVFoundation
 import CallKit
 import Foundation
 import PromiseKit
@@ -6,31 +7,43 @@ import Shared
 import UIKit
 import UserNotifications
 
-/// Rings `incoming_call` notifications through CallKit and reports what the user did back to Home Assistant.
+/// Rings `incoming_call` notifications through CallKit, carries the answered call, and reports what the user did
+/// back to Home Assistant.
 ///
-/// The call only exists to ring: Home Assistant does not carry audio or video through CallKit. The conversation
-/// itself happens in the page the call names (`url`), so answering opens that page and then hands the audio
-/// session over to it by ending the CallKit call once the app is in front.
+/// What answering does depends on the call:
+///
+/// - **With `entity_id`** (a camera), the call is a real call. Answering connects that camera's WebRTC stream
+///   (`IncomingCallMediaSession`) inside the audio session CallKit activates for the call
+///   (`IncomingCallAudioSession`): the camera's audio plays on the earpiece, the speaker, a Bluetooth headset or
+///   in CarPlay, and the microphone reaches the camera when it supports two-way audio. Mute and End work from the
+///   lock screen, CarPlay, the Apple Watch and headset buttons. When the app is in front, it shows the call screen
+///   (`IncomingCallView`) with the camera's video.
+/// - **Without**, the call only rings: answering opens the page it names (`url`), then hands the audio over to it
+///   by ending the CallKit call once the app is in front.
 ///
 /// What happens to a call, and the `mobile_app_notification_action` event Home Assistant receives for it, with
 /// the call's `action_data` (its tag included):
 ///
-/// | The user…                       | Event          | CallKit call            |
-/// |---------------------------------|----------------|-------------------------|
-/// | answers                         | `CALL_ANSWER`  | ended once the app is in front, or after `handOffTimeout` |
-/// | declines                        | `CALL_DECLINE` | ended                   |
-/// | lets it ring for `timeout`      | `CALL_MISSED`  | ended as unanswered     |
-/// | is already ringing for a call   | `CALL_BUSY`    | ended right away        |
-/// | has Focus or blocks it (iOS)    | `CALL_MISSED`  | never shown             |
+/// | The user…                         | Event           | CallKit call                                       |
+/// |-----------------------------------|-----------------|----------------------------------------------------|
+/// | answers                           | `CALL_ANSWER`   | connected (camera), or handed off to the page      |
+/// | hangs up a connected camera call  | `CALL_HANGUP`   | ended                                              |
+/// | answers, but the camera fails     | `CALL_FAILED`   | ended as failed                                    |
+/// | declines                          | `CALL_DECLINE`  | ended                                              |
+/// | lets it ring for `timeout`        | `CALL_MISSED`   | ended as unanswered                                |
+/// | is already in a call              | `CALL_BUSY`     | ended right away                                   |
+/// | has Focus or blocks it (iOS)      | `CALL_MISSED`   | never shown                                        |
 ///
-/// Home Assistant stops a ringing call with `clear_notification` and the call's tag (the caller hung up, or the
-/// call was answered on another device); no event is sent for that. Only a request from the call's own server,
-/// made after the call started ringing, stops it (`IncomingCallEndRequest`).
+/// Home Assistant ends a call with `clear_notification` and the call's tag, ringing or answered (the caller hung
+/// up, or the call was answered on another device); no event is sent for that. Only a request from the call's own
+/// server, made after the call started ringing, ends it (`IncomingCallEndRequest`).
 ///
-/// When CallKit cannot report a call for another reason, it is shown as a time-sensitive notification with the
-/// same Answer and Decline actions, which send the same events.
+/// When CallKit cannot report a call, it is shown as a time-sensitive notification with the same Answer and
+/// Decline actions, which send the same events. Answering a camera call from that notification still connects it
+/// through CallKit (`answer(fromNotification:)`).
 ///
-/// Everything here runs on the main queue: CallKit's delegate queue, report completions and timers included.
+/// Everything here runs on the main queue: CallKit's delegate queue, report completions, media callbacks and
+/// timers included.
 final class IncomingCallController: NSObject {
     /// How long an answered call stays on the in-call screen while the user has not opened the app.
     static let handOffTimeout: TimeInterval = 60
@@ -50,9 +63,19 @@ final class IncomingCallController: NSObject {
         let startedAt: Date
         var state: State
         var timer: DispatchWorkItem?
+        /// Answered as soon as CallKit has it: the user already answered the call's notification.
+        var answersWhenReported = false
+        /// The camera's audio and video, once a call with `entity_id` is answered.
+        var media: IncomingCallMedia?
+        /// The in-app call screen, while it is shown.
+        var screen: IncomingCallScreenModel?
     }
 
     private let provider: IncomingCallProvider
+    private let transactions: IncomingCallTransactions
+    private let audio: IncomingCallAudioSession
+    private let makeMedia: (IncomingCallRequest) -> IncomingCallMedia?
+    private let presentScreen: (IncomingCallScreenModel) -> Void
     private let sendAction: (IncomingCallAction, IncomingCallRequest) -> Void
     private let openPage: (IncomingCallRequest) -> Void
     private let postFallback: (IncomingCallRequest) -> Void
@@ -62,10 +85,16 @@ final class IncomingCallController: NSObject {
     private let drainEndRequests: () -> [IncomingCallEndRequest]
 
     private var calls = [UUID: Call]()
+    /// Whether CallKit's activation of the audio session was handed to `audio`, so its deactivation is too.
+    private var isMediaAudioActive = false
     private var observers = [NSObjectProtocol]()
 
     init(
         provider: IncomingCallProvider = CXProvider(configuration: IncomingCallController.configuration),
+        transactions: IncomingCallTransactions = CXCallController(),
+        audio: IncomingCallAudioSession = IncomingCallWebRTCAudioSession(),
+        makeMedia: @escaping (IncomingCallRequest) -> IncomingCallMedia? = IncomingCallController.defaultMakeMedia,
+        presentScreen: @escaping (IncomingCallScreenModel) -> Void = IncomingCallScreenPresenter.present,
         sendAction: @escaping (IncomingCallAction, IncomingCallRequest) -> Void = IncomingCallController.defaultSend,
         open: @escaping (IncomingCallRequest) -> Void = IncomingCallController.defaultOpen,
         postFallback: @escaping (IncomingCallRequest) -> Void = IncomingCallController.defaultPostFallback,
@@ -75,6 +104,10 @@ final class IncomingCallController: NSObject {
         drainEndRequests: @escaping () -> [IncomingCallEndRequest] = IncomingCallPendingEnd.drainAll
     ) {
         self.provider = provider
+        self.transactions = transactions
+        self.audio = audio
+        self.makeMedia = makeMedia
+        self.presentScreen = presentScreen
         self.sendAction = sendAction
         self.openPage = open
         self.postFallback = postFallback
@@ -150,6 +183,24 @@ final class IncomingCallController: NSObject {
     ///   requires such a launch to report a call to CallKit, so even a call that cannot ring is reported and
     ///   ended at once instead of being skipped.
     func report(_ request: IncomingCallRequest, mustReport: Bool = false) {
+        report(request, mustReport: mustReport, answersWhenReported: false)
+    }
+
+    /// Handles the Answer action of a camera call that was shown as a notification (`fallbackRequest(for:)`), with
+    /// the app now in front: the call is reported to CallKit and answered right away, so it is carried exactly as
+    /// if it had rung. `CALL_ANSWER` was already sent with the notification action, so it is not sent again.
+    ///
+    /// - Returns: `false` when the call is not one to connect here (no camera, or another call in progress); the
+    ///   caller then opens its page as for any notification.
+    func answer(fromNotification request: IncomingCallRequest) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard request.carriesMedia, calls.isEmpty else { return false }
+        Current.Log.info("incoming call \(request.tag) answered from its notification, connecting it")
+        report(request, mustReport: false, answersWhenReported: true)
+        return true
+    }
+
+    private func report(_ request: IncomingCallRequest, mustReport: Bool, answersWhenReported: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
 
         // A call still being reported counts: it is already on its way to the screen.
@@ -169,12 +220,24 @@ final class IncomingCallController: NSObject {
         let uuid = UUID()
         if !isBusy {
             // Reserved before CallKit answers, so a second delivery, a clear or a reset in the meantime sees it.
-            calls[uuid] = Call(uuid: uuid, request: request, startedAt: now(), state: .reporting)
+            calls[uuid] = Call(
+                uuid: uuid,
+                request: request,
+                startedAt: now(),
+                state: .reporting,
+                answersWhenReported: answersWhenReported
+            )
         }
 
         provider.reportNewIncomingCall(with: uuid, update: Self.update(for: request)) { [weak self] error in
             DispatchQueue.main.async {
-                self?.didReport(uuid: uuid, request: request, error: error, isBusy: isBusy)
+                self?.didReport(
+                    uuid: uuid,
+                    request: request,
+                    error: error,
+                    isBusy: isBusy,
+                    answersWhenReported: answersWhenReported
+                )
             }
         }
     }
@@ -192,9 +255,21 @@ final class IncomingCallController: NSObject {
         }
     }
 
-    private func didReport(uuid: UUID, request: IncomingCallRequest, error: Error?, isBusy: Bool) {
+    private func didReport(
+        uuid: UUID,
+        request: IncomingCallRequest,
+        error: Error?,
+        isBusy: Bool,
+        answersWhenReported: Bool
+    ) {
         if let error {
             calls[uuid] = nil
+            if answersWhenReported {
+                // The user answered and is looking at the app: give them the page rather than nothing.
+                Current.Log.error("could not report answered call \(request.tag), opening its page: \(error)")
+                openPage(request)
+                return
+            }
             switch (error as? CXErrorCodeIncomingCallError)?.code {
             case .filteredByDoNotDisturb, .filteredByBlockList:
                 // The user asked not to be disturbed: no ringing, and no notification around it either.
@@ -228,6 +303,10 @@ final class IncomingCallController: NSObject {
 
         // A clear may have been queued while iOS was still launching the app, before anything listened for it.
         drainPendingEnds()
+
+        if answersWhenReported, calls[uuid] != nil {
+            requestAction(CXAnswerCallAction(call: uuid))
+        }
     }
 
     private func didTimeOut(uuid: UUID) {
@@ -264,16 +343,123 @@ final class IncomingCallController: NSObject {
 
     private func didBecomeActive() {
         drainPendingEnds()
-        // The page is in front now: hand the audio session over to it.
         for call in calls.values where call.state == .answered {
-            finish(call, reason: .remoteEnded)
+            if call.media != nil {
+                showScreen(uuid: call.uuid)
+            } else {
+                // The page is in front now: hand the audio session over to it.
+                finish(call, reason: .remoteEnded)
+            }
         }
     }
 
+    /// Ends a call that CallKit still has.
     private func finish(_ call: Call, reason: CXCallEndedReason) {
+        tearDown(call)
+        provider.reportCall(with: call.uuid, endedAt: nil, reason: reason)
+    }
+
+    /// Forgets a call, stopping its timer, its media and its screen.
+    private func tearDown(_ call: Call) {
+        // `call` may be a copy from before the media or the screen were added.
+        let call = calls[call.uuid] ?? call
         call.timer?.cancel()
         calls[call.uuid] = nil
-        provider.reportCall(with: call.uuid, endedAt: nil, reason: reason)
+        if let media = call.media {
+            media.stop()
+            audio.reset()
+        }
+        if let screen = call.screen {
+            MainActor.assumeIsolated { screen.end() }
+        }
+    }
+
+    // MARK: - Answered calls with a camera
+
+    private func connectMedia(_ media: IncomingCallMedia, for uuid: UUID) {
+        media.onConnected = { [weak self] in self?.mediaDidConnect(uuid: uuid) }
+        media.onChange = { [weak self] in self?.refreshScreen(uuid: uuid) }
+        media.onEnd = { [weak self] reason in self?.mediaDidEnd(uuid: uuid, reason: reason) }
+        media.start()
+    }
+
+    private func mediaDidConnect(uuid: UUID) {
+        guard let call = calls[uuid] else { return }
+        Current.Log.info("incoming call \(call.request.tag) is connected")
+        refreshScreen(uuid: uuid)
+    }
+
+    private func mediaDidEnd(uuid: UUID, reason: IncomingCallMediaEnd) {
+        guard let call = calls[uuid] else { return }
+        Current.Log.error("incoming call \(call.request.tag) lost its camera: \(reason)")
+        sendAction(.failed, call.request)
+        finish(call, reason: .failed)
+    }
+
+    private func showScreen(uuid: UUID) {
+        guard var call = calls[uuid], let media = call.media, call.screen == nil else { return }
+        let screen = MainActor.assumeIsolated {
+            IncomingCallScreenModel(callerName: Self.displayName(for: call.request), hasVideo: call.request.hasVideo)
+        }
+        MainActor.assumeIsolated {
+            screen.onSetMuted = { [weak self] muted in
+                self?.requestAction(CXSetMutedCallAction(call: uuid, muted: muted))
+            }
+            screen.onSetSpeakerEnabled = { [weak self] enabled in
+                self?.audio.setSpeakerEnabled(enabled)
+                self?.refreshScreen(uuid: uuid)
+            }
+            screen.onHangUp = { [weak self] in
+                self?.requestAction(CXEndCallAction(call: uuid))
+            }
+            screen.onAttachRenderer = { [weak media] renderer in
+                media?.attach(renderer: renderer)
+            }
+        }
+        call.screen = screen
+        calls[uuid] = call
+        refreshScreen(uuid: uuid)
+        presentScreen(screen)
+    }
+
+    private func refreshScreen(uuid: UUID) {
+        guard let call = calls[uuid], let media = call.media, let screen = call.screen else { return }
+        let isSpeakerEnabled = audio.isSpeakerEnabled
+        MainActor.assumeIsolated {
+            screen.status = media.isConnected ? .connected : .connecting
+            screen.isMicrophoneAvailable = media.isMicrophoneAvailable
+            screen.isMuted = media.isMuted
+            screen.isSpeakerEnabled = isSpeakerEnabled
+        }
+    }
+
+    /// Asks CallKit to perform an action the user took in the app, so every screen of the call agrees.
+    private func requestAction(_ action: CXCallAction) {
+        transactions.request(CXTransaction(action: action)) { [weak self] error in
+            guard let error else { return }
+            DispatchQueue.main.async {
+                self?.actionWasRefused(action, error: error)
+            }
+        }
+    }
+
+    private func actionWasRefused(_ action: CXCallAction, error: Error) {
+        Current.Log.error("CallKit refused \(type(of: action)) for an incoming call: \(error)")
+        guard let call = calls[action.callUUID] else { return }
+        switch action {
+        case is CXAnswerCallAction where call.state == .ringing:
+            // Answered from its notification, yet CallKit would not answer it: open the page instead.
+            finish(call, reason: .failed)
+            openPage(call.request)
+        case is CXEndCallAction:
+            // The user hung up: the call ends, whatever CallKit thinks.
+            if call.media != nil, call.state == .answered {
+                sendAction(.hangUp, call.request)
+            }
+            finish(call, reason: .remoteEnded)
+        default:
+            break
+        }
     }
 
     private static func update(for request: IncomingCallRequest) -> CXCallUpdate {
@@ -294,8 +480,10 @@ final class IncomingCallController: NSObject {
 
 extension IncomingCallController: CXProviderDelegate {
     func providerDidReset(_ provider: CXProvider) {
-        calls.values.forEach { $0.timer?.cancel() }
+        Current.Log.info("CallKit reset, dropping \(calls.count) incoming call(s)")
+        calls.values.forEach(tearDown(_:))
         calls.removeAll()
+        isMediaAudioActive = false
     }
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
@@ -306,14 +494,37 @@ extension IncomingCallController: CXProviderDelegate {
         }
 
         call.timer?.cancel()
+        call.timer = nil
         call.state = .answered
+        // Answered from its notification: that action already sent `CALL_ANSWER`.
+        let sendsAnswer = !call.answersWhenReported
+
+        if let media = makeMedia(call.request) {
+            Current.Log.info("incoming call \(call.request.tag) answered, connecting its camera")
+            // Before fulfilling: CallKit activates the audio session right after, and WebRTC must be waiting for it.
+            audio.prepare(hasVideo: call.request.hasVideo)
+            call.media = media
+            calls[uuid] = call
+            action.fulfill()
+            if sendsAnswer {
+                sendAction(.answer, call.request)
+            }
+            connectMedia(media, for: uuid)
+            if isAppActive() {
+                showScreen(uuid: uuid)
+            }
+            return
+        }
+
         // Captures the id only: the call is a value, and the work item is stored back into it.
         let handOff = DispatchWorkItem { [weak self] in self?.didTimeOut(uuid: uuid) }
         call.timer = handOff
         calls[uuid] = call
         action.fulfill()
 
-        sendAction(.answer, call.request)
+        if sendsAnswer {
+            sendAction(.answer, call.request)
+        }
         openPage(call.request)
 
         if isAppActive() {
@@ -329,19 +540,34 @@ extension IncomingCallController: CXProviderDelegate {
             return
         }
 
-        call.timer?.cancel()
-        calls[call.uuid] = nil
+        tearDown(call)
         action.fulfill()
 
-        // Hanging up after answering only leaves the in-call screen; the page keeps the conversation.
         if call.state != .answered {
             sendAction(.decline, call.request)
+        } else if call.media != nil {
+            Current.Log.info("incoming call \(call.request.tag) hung up")
+            sendAction(.hangUp, call.request)
         }
+        // Hanging up a call without a camera only leaves the in-call screen; the page keeps the conversation.
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
-        // There is no CallKit audio to mute; accept it so the in-call screen does not show an error.
+        // A call without a camera has no audio to mute; it is still accepted, so the in-call screen shows no error.
+        calls[action.callUUID]?.media?.setMuted(action.isMuted)
         action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        guard calls.values.contains(where: { $0.media != nil }) else { return }
+        isMediaAudioActive = true
+        audio.didActivate(audioSession)
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        guard isMediaAudioActive else { return }
+        isMediaAudioActive = false
+        audio.didDeactivate(audioSession)
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
@@ -358,6 +584,12 @@ extension IncomingCallController: CXProviderDelegate {
 extension IncomingCallController {
     static func server(for request: IncomingCallRequest) -> Server? {
         request.webhookID.flatMap { Current.servers.server(forWebhookID: $0) }
+    }
+
+    /// The camera stream of a call with `entity_id`, on the server that sent the call.
+    static func defaultMakeMedia(_ request: IncomingCallRequest) -> IncomingCallMedia? {
+        guard let cameraEntityID = request.cameraEntityID, let server = server(for: request) else { return nil }
+        return IncomingCallMediaSession(server: server, cameraEntityID: cameraEntityID)
     }
 
     static func displayName(for request: IncomingCallRequest) -> String {
@@ -416,6 +648,10 @@ extension IncomingCallController {
         if let url = request.url {
             homeassistant["url"] = url
         }
+        if let cameraEntityID = request.cameraEntityID {
+            // Read back by `answer(fromNotification:)` when the user answers.
+            homeassistant["entity_id"] = cameraEntityID
+        }
 
         var userInfo: [AnyHashable: Any] = [
             "homeassistant": homeassistant,
@@ -436,6 +672,10 @@ extension IncomingCallController {
         ]
         if let webhookID = request.webhookID {
             userInfo["webhook_id"] = webhookID
+        }
+        if let cameraEntityID = request.cameraEntityID {
+            // Shows the camera live when the notification is expanded, like any notification with `entity_id`.
+            userInfo["entity_id"] = cameraEntityID
         }
         content.userInfo = userInfo
 

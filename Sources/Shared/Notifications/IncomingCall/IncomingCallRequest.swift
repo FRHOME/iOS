@@ -17,11 +17,17 @@ import Foundation
 /// - The server is the one the notification was delivered for (its `webhook_id`); an `action_data.webhook_id`
 ///   from the automation never overrides it.
 /// - `timeout` is how long the phone rings before the call counts as missed, clamped to `timeoutRange`.
+/// - `entity_id` names the camera that carries the call's audio and video once it is answered. Only a `camera.`
+///   entity id is accepted (`camera.front_door`); the stream is always requested from the server that sent the
+///   call, through the same `camera/webrtc/*` commands the app's camera player uses, so it reaches nothing the
+///   user could not already open in the app. Without it, answering opens `url` as before.
 public struct IncomingCallRequest: Equatable {
     public static let command = "incoming_call"
     public static let maximumCallerLength = 64
     public static let defaultTimeout: TimeInterval = 45
     public static let timeoutRange: ClosedRange<TimeInterval> = 10 ... 120
+    /// Home Assistant caps entity ids at 255 characters.
+    public static let maximumEntityIDLength = 255
 
     /// Marks an `incoming_call` shown as a notification after its command was removed (`IncomingCallRouting`).
     public static let notificationMarker = "incoming_call_notification"
@@ -40,6 +46,8 @@ public struct IncomingCallRequest: Equatable {
     public var url: String?
     public var timeout: TimeInterval
     public var webhookID: String?
+    /// The camera whose WebRTC stream carries the answered call, if any.
+    public var cameraEntityID: String?
     /// Sent back as `action_data` with every call event: the automation's own `action_data` and the call fields.
     public var actionData: [String: Any]
 
@@ -50,6 +58,7 @@ public struct IncomingCallRequest: Equatable {
         url: String?,
         timeout: TimeInterval,
         webhookID: String?,
+        cameraEntityID: String? = nil,
         actionData: [String: Any] = [:]
     ) {
         self.tag = tag
@@ -58,7 +67,13 @@ public struct IncomingCallRequest: Equatable {
         self.url = url
         self.timeout = timeout
         self.webhookID = webhookID
+        self.cameraEntityID = cameraEntityID
         self.actionData = actionData
+    }
+
+    /// Whether answering connects the call's own audio (and video) instead of opening a page.
+    public var carriesMedia: Bool {
+        cameraEntityID != nil
     }
 
     /// Parses the `homeassistant` dictionary of a notification. `serverURLs` are the addresses of the server the
@@ -97,6 +112,7 @@ public struct IncomingCallRequest: Equatable {
             url: allowedURL(hadict["url"], serverURLs: serverURLs),
             timeout: clampedTimeout(hadict["timeout"]),
             webhookID: hadict["webhook_id"] as? String,
+            cameraEntityID: cameraEntityID(hadict["entity_id"]),
             actionData: actionData
         ))
     }
@@ -160,6 +176,19 @@ public struct IncomingCallRequest: Equatable {
         return min(max(seconds, timeoutRange.lowerBound), timeoutRange.upperBound)
     }
 
+    /// Keeps an entity id only when it names a camera: `camera.` followed by a Home Assistant object id.
+    static func cameraEntityID(_ value: Any?) -> String? {
+        guard let raw = value as? String, raw.count <= maximumEntityIDLength, raw.hasPrefix("camera.") else {
+            return nil
+        }
+        let objectID = raw.dropFirst("camera.".count)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_")
+        guard !objectID.isEmpty, objectID.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        return raw
+    }
+
     /// Keeps a URL only when it stays on the server that sent the call, as a path on that server.
     static func allowedURL(_ value: Any?, serverURLs: [URL]) -> String? {
         guard let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
@@ -217,6 +246,7 @@ public struct IncomingCallRequest: Equatable {
             lhs.url == rhs.url &&
             lhs.timeout == rhs.timeout &&
             lhs.webhookID == rhs.webhookID &&
+            lhs.cameraEntityID == rhs.cameraEntityID &&
             NSDictionary(dictionary: lhs.actionData).isEqual(to: rhs.actionData)
     }
 }

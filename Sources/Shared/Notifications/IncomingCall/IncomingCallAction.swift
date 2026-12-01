@@ -13,4 +13,9 @@ public enum IncomingCallAction: String, CaseIterable {
     case missed = "CALL_MISSED"
     /// Another call was already ringing or in progress.
     case busy = "CALL_BUSY"
+    /// The user hung up a call that was carrying its camera's audio. Sent only for calls with an `entity_id`: a
+    /// call without one hands over to its page when answered, and the page decides when the conversation ends.
+    case hangUp = "CALL_HANGUP"
+    /// The call was answered, but its camera's audio could not be connected, or the connection was lost.
+    case failed = "CALL_FAILED"
 }
